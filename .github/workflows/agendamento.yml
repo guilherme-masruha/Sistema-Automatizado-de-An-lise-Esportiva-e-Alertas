@@ -1,4 +1,4 @@
-name: Executar Robo Betano Diariamente
+name: Execução de análise esportiva
 
 on:
   schedule:
