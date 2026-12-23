@@ -14,7 +14,7 @@ Bot automatizado desenvolvido em Python para coleta, processamento e análise de
 * **Linguagem:** Python
 * **Integração & Mensageria:** Telegram Bot API, REST APIs
 * **Manipulação de Dados:** JSON, Estruturas de Dados Nativas (Dicionários)
-* **Automação:** GitHub Actions / Agendamento de tarefas *(ajuste caso rode localmente ou em nuvem)*
+* **Automação:** GitHub Actions 
 
 ## Como Funciona
 
