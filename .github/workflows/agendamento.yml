@@ -23,7 +23,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests google-genai
 
-      - name: Executar o robô
+      - name: Executar pipeline de análise
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
@@ -37,4 +37,5 @@ jobs:
           FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
           APIFOOTBALL_KEY: ${{ secrets.APIFOOTBALL_KEY }}
           APIOPENWEATHER_KEY: ${{ secrets.APIOPENWEATHER_KEY }}
+          GROUNDING_ATIVO: "false"
         run: python main.py

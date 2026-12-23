@@ -31,11 +31,9 @@ GEMINI_KEYS = [k for k in GEMINI_KEYS if k]
 
 # Modelo pra geração de texto normal (Etapa 1, formatação de fallback).
 MODEL_PADRAO = "gemini-3.6-flash"
-# Modelo específico pra chamadas com Google Search (Etapa 2). No free tier,
-# grounding só está disponível em gemini-2.5-flash / gemini-2.5-flash-lite —
-# a família 3.x não tem grounding gratuito, é por isso que as 6 chaves
-# (mesmo de contas diferentes) falhavam igual. Se um dia isso mudar de novo
-# (ou você ativar billing), pode voltar pro MODEL_PADRAO aqui.
+# Modelo para chamadas com Google Search (Etapa 2). O gemini-2.5-flash responde
+# 404 para chaves novas, e os modelos Flash 3.x não têm busca no plano gratuito.
+# Por isso o workflow define GROUNDING_ATIVO=false.
 MODEL_GROUNDING = os.getenv("MODEL_GROUNDING", "gemini-2.5-flash").strip()
 
 LIGAS = [
@@ -51,11 +49,22 @@ MAPA_COMPETICOES_FOOTBALL_DATA = {
     "soccer_france_ligue_one": "FL1", "soccer_efl_champ": "ELC"
 }
 
-# Arquivo de histórico de bilhetes enviados (usado pra graduar green/red depois).
-# IMPORTANTE: em GitHub Actions o runner é efêmero — sem um passo de
-# "git commit/push" desse arquivo de volta pro repo (ou um storage externo),
-# ele é perdido a cada execução e o histórico nunca acumula. Ver nota no chat.
+# Histórico das seleções enviadas, usado para comparar o modelo com os resultados.
+# IMPORTANTE: no GitHub Actions o runner é efêmero. Sem persistir este arquivo
+# (commit no repositório ou storage externo), o histórico não acumula.
 HISTORICO_PATH = "historico_apostas.json"
+
+# Tempo máximo de espera por resposta do Gemini, em milissegundos.
+GEMINI_TIMEOUT_MS = 120_000
+
+def descrever_erro(e):
+    """Descreve um erro só pelo tipo e código HTTP. Os logs do Actions são
+    públicos: a mensagem bruta pode trazer a URL com a chave da API ou o token."""
+    codigo = getattr(e, "code", None) or getattr(getattr(e, "response", None), "status_code", None)
+    return f"{type(e).__name__} (HTTP {codigo})" if codigo else type(e).__name__
+
+def criar_cliente_gemini(key):
+    return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
 
 # ==========================================
 # 2. NORMALIZAÇÃO DE NOMES
@@ -155,7 +164,7 @@ def buscar_tabela_competicao(codigo_competicao):
         return {}
 
 # ==========================================
-# 4. MODELO ESTATÍSTICO (Poisson) — NOVO
+# 4. MODELO ESTATÍSTICO (Poisson)
 # ==========================================
 def _poisson_pmf(k, lam):
     if lam <= 0:
@@ -181,7 +190,7 @@ def calcular_probabilidades_poisson(exp_casa, exp_fora, max_gols=6):
     }
 
 def probabilidades_implicitas_sem_vig(odds_dict):
-    """Remove a margem da casa (overround) normalizando as probabilidades
+    """Remove a margem embutida nas odds (overround) normalizando as probabilidades
     implícitas (1/odd) pra somarem 100%. Sem isso, a comparação com o modelo
     fica injustamente pessimista pro lado do modelo."""
     implicitas = {k: (1 / v) for k, v in odds_dict.items() if v}
@@ -204,19 +213,19 @@ def montar_texto_modelo(home_team, away_team, resumo_casa, resumo_fora, odds_h2h
         for nome, prob_modelo in [(home_team, probs['casa']), ("Draw", probs['empate']), (away_team, probs['fora'])]:
             prob_odd = fair.get(nome)
             if prob_odd is not None and prob_modelo - prob_odd >= 0.03:
-                partes.append(f"[VALOR em {nome}: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
+                partes.append(f"[DIVERGÊNCIA em {nome}: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
 
     if odds_totals_25:
         fair_t = probabilidades_implicitas_sem_vig(odds_totals_25)
         for nome, prob_modelo in [("Over", probs['over25']), ("Under", probs['under25'])]:
             prob_odd = fair_t.get(nome)
             if prob_odd is not None and prob_modelo - prob_odd >= 0.03:
-                partes.append(f"[VALOR em {nome} 2.5: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
+                partes.append(f"[DIVERGÊNCIA em {nome} 2.5: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
 
     return "MODELO (Poisson, baseado em médias reais de gols): " + " | ".join(partes)
 
 # ==========================================
-# 5. ETAPA 1: BUSCAR ODDS E MONTAR BASE
+# 5. ETAPA 1: COLETAR ODDS E MONTAR A BASE DE DADOS
 # ==========================================
 def buscar_jogos_do_dia():
     jogos_disponiveis = []
@@ -230,9 +239,9 @@ def buscar_jogos_do_dia():
         tabela_liga = tabelas_cache.get(codigo_fd, {})
 
         url = f"https://api.the-odds-api.com/v4/sports/{liga}/odds/"
-        params = {"apiKey": ODDS_API_KEY, "regions": "eu", "markets": "h2h,totals,spreads"}
+        params = {"apiKey": ODDS_API_KEY, "regions": "eu", "markets": "h2h,totals"}
         try:
-            resposta = requests.get(url, params=params)
+            resposta = requests.get(url, params=params, timeout=10)
             resposta.raise_for_status()
             for jogo in resposta.json():
                 data_jogo = datetime.strptime(jogo['commence_time'], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).date()
@@ -271,10 +280,11 @@ def buscar_jogos_do_dia():
                             f"FORA: {jogo['away_team']} (Tabela: {texto_fora}) \n"
                             f"ODDS: {' | '.join(odds_str_list)} \n"
                             f"{modelo_texto} \n"
-                            f"-" * 40
+                            + "-" * 40
                         )
                         jogos_disponiveis.append(info_jogo)
-        except Exception:
+        except Exception as e:
+            print(f"[Odds] Falha ao consultar {liga}: {descrever_erro(e)}")
             continue
 
     LIMITE_MAXIMO_JOGOS = 30
@@ -284,28 +294,29 @@ def buscar_jogos_do_dia():
     return "\n".join(jogos_disponiveis)
 
 # ==========================================
-# 6. ETAPA 1: IA MONTA MÚLTIPLA CANDIDATA
+# 6. ETAPA 1: ANÁLISE INICIAL COM IA
 # ==========================================
 def analisar_com_ia_candidata(lista_de_jogos):
     prompt_master = f"""
-    Você é Analista Sênior de Sports Trading na Betano.
-    MISSÃO: montar 1 múltipla candidata (odd ~20.00), com jogos do texto abaixo.
+    Você é analista de dados especializado em modelagem de probabilidades no futebol.
+    OBJETIVO: montar 1 seleção combinada (odd combinada ~20.00), com jogos do texto abaixo.
 
-    REGRAS DE OURO:
+    CRITÉRIOS DE ANÁLISE:
     1. Baseie-se em posição, saldo, forma recente, odds e, principalmente, na linha MODELO
        (probabilidade calculada via Poisson a partir de médias reais de gols). Quando o MODELO
-       marcar [VALOR] em um mercado, isso é um sinal estatístico real — priorize esses mercados.
-       Quando o MODELO estiver indisponível para um jogo, trate a escolha ali como mais especulativa.
+       marcar [DIVERGÊNCIA] em um mercado, a probabilidade estimada está acima da implícita nas
+       odds — priorize esses mercados. Quando o MODELO estiver indisponível para um jogo, trate
+       a escolha ali como de maior incerteza.
     2. Só use mercados com dado real por trás: vencedor (H2H) e Over/Under de gols (TOTALS).
        Não invente ou infira estatísticas de escanteios/cartões — não há dado confiável pra isso
-       nesta versão do robô, então NÃO inclua esses mercados.
+       nesta versão do pipeline, então NÃO inclua esses mercados.
     3. NÃO combine duas seleções do mesmo jogo (ex: vencedor + over gols do mesmo confronto),
        mesmo que pareça aumentar a odd — mercados do mesmo jogo costumam ser correlacionados
        (ex: time favorito vencer e o jogo ter mais gols andam juntos), e isso infla a odd
        combinada sem valor estatístico real correspondente. Uma seleção por jogo.
 
     FORMATO OBRIGATÓRIO:
-    Responda apenas com o texto da múltipla e as justificativas breves (cite o MODELO quando usar).
+    Responda apenas com o texto da seleção combinada e as justificativas breves (cite o MODELO quando usar).
     NO FINAL DA MENSAGEM, adicione exatamente a tag ###JOGOS_ESCOLHIDOS### e abaixo dela um JSON
     com os jogos escolhidos, incluindo o mercado e a seleção exatos:
     [{{"home": "Time A", "away": "Time B", "mercado": "H2H", "selecao": "Time A", "odd": 1.85}},
@@ -314,17 +325,20 @@ def analisar_com_ia_candidata(lista_de_jogos):
     JOGOS DISPONÍVEIS:
     {lista_de_jogos}
     """
-    for key in GEMINI_KEYS:
+    for i, key in enumerate(GEMINI_KEYS, start=1):
         try:
-            print(f"[Etapa 1] Conectando Gemini (Chave {key[-4:]})...")
-            client = genai.Client(api_key=key)
+            print(f"[Etapa 1] Conectando Gemini (chave {i}/{len(GEMINI_KEYS)})...")
+            client = criar_cliente_gemini(key)
             response = client.models.generate_content(
                 model=MODEL_PADRAO,
                 contents=prompt_master,
                 config=types.GenerateContentConfig(temperature=0.2)
             )
-            return response.text
-        except Exception:
+            if response.text:
+                return response.text
+            print(f"[Etapa 1] Resposta vazia na chave {i}.")
+        except Exception as e:
+            print(f"[Etapa 1] Erro na chave {i}: {descrever_erro(e)}")
             continue
     return "Erro Crítico: Todas as chaves falharam na Etapa 1."
 
@@ -340,15 +354,12 @@ def extrair_candidata(resposta):
     return texto.strip(), jogos
 
 # ==========================================
-# 7. ETAPA 2: IA "GOOGLA" OS JOGOS ESCOLHIDOS
-#    (agora focada só no que os dados estruturados NÃO cobrem:
+# 7. ETAPA 2: CHECAGEM DE CONTEXTO VIA GOOGLE SEARCH
+#    (focada só no que os dados estruturados NÃO cobrem:
 #    desfalques de última hora e confrontos diretos recentes)
 # ==========================================
-# Agora que a Etapa 2 usa MODEL_GROUNDING (gemini-2.5-flash) em vez do
-# gemini-3.6-flash pra chamada com busca, o default volta a ser "true".
-# Se voltar a falhar nas 6 chaves mesmo assim, o fallback formatado cobre
-# (não quebra o envio) — mas nesse caso defina GROUNDING_ATIVO=false pra não
-# gastar 6 tentativas à toa até investigar de novo.
+# Com GROUNDING_ATIVO=false, a Etapa 2 pula a busca e só formata o relatório,
+# sem gastar uma tentativa por chave quando a busca não está disponível.
 GROUNDING_ATIVO = os.getenv("GROUNDING_ATIVO", "true").strip().lower() == "true"
 
 def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
@@ -362,11 +373,11 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
     lista_jogos_str = ", ".join([f"{j.get('home')} vs {j.get('away')}" for j in jogos_escolhidos])
 
     prompt_refinamento = f"""
-    Você montou a seguinte múltipla candidata, já baseada em modelo estatístico (Poisson) e odds:
+    Você montou a seguinte seleção combinada, já baseada em modelo estatístico (Poisson) e odds:
     {bilhete_candidato}
 
     Use a ferramenta de Busca do Google (Google Search) para checar, para cada confronto abaixo,
-    apenas o que os dados estruturados do robô NÃO cobrem:
+    apenas o que os dados estruturados do pipeline NÃO cobrem:
     {lista_jogos_str}
 
     PESQUISE ESPECIFICAMENTE:
@@ -378,25 +389,25 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
     "Dado não localizado na busca". NUNCA invente estatísticas.
 
     TAREFA DE REFINAMENTO:
-    - Cruze o resultado da sua pesquisa com o bilhete que você montou.
+    - Cruze o resultado da sua pesquisa com a análise que você montou.
     - Se um desfalque relevante contradiz a tese estatística (ex: artilheiro suspenso), TROQUE o
-      mercado escolhido para algo mais seguro, ou remova essa perna se não houver alternativa segura.
+      mercado escolhido por um de menor incerteza, ou remova essa seleção se não houver alternativa.
     - Caso contrário, mantenha e enriqueça a justificativa.
 
     FORMATO DE SAÍDA EXIGIDO:
-    Crie o bilhete final no padrão profissional do Telegram. Na seção de 🔍 FUNDAMENTAÇÃO TÁTICA,
+    Crie o relatório final de análise, em formato adequado ao Telegram. Na seção de 🔍 FUNDAMENTAÇÃO TÁTICA,
     ao final da explicação de CADA JOGO, adicione OBRIGATORIAMENTE esta linha exata:
 
     **📊 Checagem:** Desfalques: [X] | Confrontos diretos recentes: [Breve resumo]
 
-    Responda diretamente com o bilhete formatado.
+    Responda diretamente com o relatório formatado.
     """
 
     ultimo_erro_foi_quota = False
-    for key in GEMINI_KEYS:
+    for i, key in enumerate(GEMINI_KEYS, start=1):
         try:
-            print(f"[Etapa 2] Ativando Agente com Google Search (Chave {key[-4:]}, modelo {MODEL_GROUNDING})...")
-            client = genai.Client(api_key=key)
+            print(f"[Etapa 2] Consultando Google Search (chave {i}/{len(GEMINI_KEYS)}, modelo {MODEL_GROUNDING})...")
+            client = criar_cliente_gemini(key)
             response = client.models.generate_content(
                 model=MODEL_GROUNDING,
                 contents=prompt_refinamento,
@@ -405,14 +416,16 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
                     tools=[{"google_search": {}}]
                 )
             )
-            return response.text
+            if response.text:
+                return response.text
+            print(f"[Etapa 2] Resposta vazia na chave {i}.")
         except Exception as e:
             msg = str(e)
             if "RESOURCE_EXHAUSTED" in msg or "429" in msg:
                 ultimo_erro_foi_quota = True
-                print(f"[Etapa 2] Cota de grounding esgotada na chave {key[-4:]}.")
+                print(f"[Etapa 2] Cota de grounding esgotada na chave {i}.")
             else:
-                print(f"[Etapa 2] Erro na chave {key[-4:]}: {e}")
+                print(f"[Etapa 2] Erro na chave {i}: {descrever_erro(e)}")
             continue
 
     print("[Etapa 2] Todas as chaves falharam. Formatando fallback sem busca...")
@@ -427,7 +440,7 @@ def formatar_fallback_sem_busca(bilhete_candidato, foi_erro_de_quota):
     )
 
     prompt_fallback = f"""
-    Reformate o texto abaixo no padrão profissional de bilhete para Telegram
+    Reformate o texto abaixo como relatório de análise de probabilidades para Telegram
     (título, lista numerada de seleções com odd e justificativa breve, sem inventar
     nenhuma estatística nova).
 
@@ -440,22 +453,25 @@ def formatar_fallback_sem_busca(bilhete_candidato, foi_erro_de_quota):
     TEXTO ORIGINAL:
     {bilhete_candidato}
     """
-    for key in GEMINI_KEYS:
+    for i, key in enumerate(GEMINI_KEYS, start=1):
         try:
-            client = genai.Client(api_key=key)
+            client = criar_cliente_gemini(key)
             response = client.models.generate_content(
                 model=MODEL_PADRAO,
                 contents=prompt_fallback,
                 config=types.GenerateContentConfig(temperature=0.1)
             )
-            return response.text
-        except Exception:
+            if response.text:
+                return response.text
+            print(f"[Formatação] Resposta vazia na chave {i}.")
+        except Exception as e:
+            print(f"[Formatação] Erro na chave {i}: {descrever_erro(e)}")
             continue
 
     return f"{aviso}\n\n{bilhete_candidato}"
 
 # ==========================================
-# 8. HISTÓRICO E VERIFICAÇÃO DE RESULTADOS — NOVO
+# 8. HISTÓRICO E VERIFICAÇÃO DE RESULTADOS
 # ==========================================
 def carregar_historico():
     if os.path.exists(HISTORICO_PATH):
@@ -507,11 +523,11 @@ def _avaliar_selecao(jogo_registrado, placar_casa, placar_fora):
         if "under" in selecao.lower():
             return "green" if total < ponto else "red"
 
-    return "manual"  # spreads e outros mercados não são graduados automaticamente
+    return "manual"  # outros mercados não são classificados automaticamente
 
 def verificar_resultados_pendentes():
     """Confere, via endpoint de scores da própria Odds API, o resultado real
-    dos bilhetes ainda pendentes e grada green/red. Retorna um resumo em texto
+    das análises pendentes e classifica cada seleção. Retorna um resumo em texto
     (ou None se não houver nada novo pra reportar)."""
     historico = carregar_historico()
     pendentes = [h for h in historico if h["status"] == "pendente"]
@@ -577,25 +593,33 @@ def verificar_resultados_pendentes():
         for j in entrada["jogos"]:
             emoji = "✅" if j.get("resultado") == "green" else ("❌" if j.get("resultado") == "red" else "➖")
             linhas.append(f"{emoji} {j['home']} x {j['away']} ({j.get('mercado','?')}: {j.get('selecao','?')}) — {j.get('placar','?')}")
-    linhas.append(f"\n*Taxa de acerto histórica (seleções graduáveis): {greens}/{total} = {taxa:.0f}%*")
+    linhas.append(f"\n*Taxa de concordância do modelo (seleções verificadas): {greens}/{total} = {taxa:.0f}%*")
     return "\n".join(linhas)
 
 # ==========================================
 # 9. TELEGRAM E EXECUÇÃO
 # ==========================================
 def enviar_telegram(mensagem):
+    """Envia a mensagem em blocos. Retorna False se algum bloco não for entregue."""
+    entregue = True
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     pedacos = [mensagem[i:i+4000] for i in range(0, len(mensagem), 4000)]
     for pedaco in pedacos:
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": pedaco, "parse_mode": "Markdown"}
         try:
-            requests.post(url, json=payload).raise_for_status()
+            requests.post(url, json=payload, timeout=15).raise_for_status()
             time.sleep(1)
         except requests.exceptions.RequestException:
-            requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": pedaco})
+            # Segunda tentativa sem Markdown, que é a causa mais comum de recusa.
+            try:
+                requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": pedaco}, timeout=15).raise_for_status()
+            except requests.exceptions.RequestException as e:
+                print(f"[Telegram] Falha no envio: {descrever_erro(e)}")
+                entregue = False
+    return entregue
 
 if __name__ == "__main__":
-    print("Iniciando Robô Trader (Versão Analítica - Modelo + Histórico)...")
+    print("Iniciando pipeline de análise de probabilidades...")
 
     resumo_resultados = verificar_resultados_pendentes()
     if resumo_resultados:
@@ -603,24 +627,27 @@ if __name__ == "__main__":
 
     grade = buscar_jogos_do_dia()
     if not grade:
-        print("Sem jogos.")
+        print("Nenhum jogo disponível para análise.")
         exit()
 
-    print("Etapa 1: Analisando e gerando candidata...")
+    print("Etapa 1: Gerando análise inicial...")
     resposta_bruta = analisar_com_ia_candidata(grade)
 
     if "Erro Crítico" in resposta_bruta:
+        print(resposta_bruta)
         enviar_telegram(f"❌ {resposta_bruta}")
-        exit()
+        exit(1)
 
     candidata, escolhidos = extrair_candidata(resposta_bruta)
 
     if escolhidos:
-        print(f"Etapa 2: IA checando desfalques e confrontos diretos de {len(escolhidos)} jogo(s)...")
+        print(f"Etapa 2: Checando contexto de {len(escolhidos)} jogo(s)...")
         bilhete_final = refinar_com_google_search(candidata, escolhidos)
     else:
         bilhete_final = candidata
 
-    enviar_telegram(bilhete_final.strip())
+    entregue = enviar_telegram(bilhete_final.strip())
     registrar_bilhete(escolhidos)
+    if not entregue:
+        exit(1)
     print("\nConcluído!") 
