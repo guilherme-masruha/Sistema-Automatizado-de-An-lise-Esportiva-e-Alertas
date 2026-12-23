@@ -231,6 +231,7 @@ def buscar_jogos_do_dia():
     jogos_disponiveis = []
     hoje_utc = datetime.now(timezone.utc).date()
     tabelas_cache = {}
+    ligas_com_falha = 0
 
     for liga in LIGAS:
         codigo_fd = MAPA_COMPETICOES_FOOTBALL_DATA.get(liga)
@@ -285,7 +286,13 @@ def buscar_jogos_do_dia():
                         jogos_disponiveis.append(info_jogo)
         except Exception as e:
             print(f"[Cotações] Falha ao consultar {liga}: {descrever_erro(e)}")
+            ligas_com_falha += 1
             continue
+
+    # Se nenhuma liga respondeu, é falha de coleta e não um dia sem jogos.
+    if ligas_com_falha == len(LIGAS) and not jogos_disponiveis:
+        print("Erro Crítico: nenhuma liga respondeu na coleta de cotações.")
+        exit(1)
 
     LIMITE_MAXIMO_JOGOS = 30
     if len(jogos_disponiveis) > LIMITE_MAXIMO_JOGOS:
