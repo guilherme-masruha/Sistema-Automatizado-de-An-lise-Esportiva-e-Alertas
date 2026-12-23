@@ -189,16 +189,16 @@ def calcular_probabilidades_poisson(exp_casa, exp_fora, max_gols=6):
         "over25": p_over25, "under25": 1 - p_over25
     }
 
-def probabilidades_implicitas_sem_vig(odds_dict):
-    """Remove a margem embutida nas odds (overround) normalizando as probabilidades
-    implícitas (1/odd) pra somarem 100%. Sem isso, a comparação com o modelo
+def probabilidades_implicitas_sem_vig(cotacoes_dict):
+    """Remove a margem embutida nas cotações (overround) normalizando as probabilidades
+    implícitas (1/cotação) pra somarem 100%. Sem isso, a comparação com o modelo
     fica injustamente pessimista pro lado do modelo."""
-    implicitas = {k: (1 / v) for k, v in odds_dict.items() if v}
+    implicitas = {k: (1 / v) for k, v in cotacoes_dict.items() if v}
     soma = sum(implicitas.values())
     if soma == 0: return {}
     return {k: v / soma for k, v in implicitas.items()}
 
-def montar_texto_modelo(home_team, away_team, resumo_casa, resumo_fora, odds_h2h, odds_totals_25):
+def montar_texto_modelo(home_team, away_team, resumo_casa, resumo_fora, cotacoes_h2h, cotacoes_totals_25):
     if not (isinstance(resumo_casa, dict) and isinstance(resumo_fora, dict)):
         return "MODELO: indisponível (faltam médias de gols na tabela pra um dos dois times)"
 
@@ -208,24 +208,24 @@ def montar_texto_modelo(home_team, away_team, resumo_casa, resumo_fora, odds_h2h
 
     partes = [f"Casa {probs['casa']*100:.0f}% / Empate {probs['empate']*100:.0f}% / Fora {probs['fora']*100:.0f}%"]
 
-    if odds_h2h:
-        fair = probabilidades_implicitas_sem_vig(odds_h2h)
+    if cotacoes_h2h:
+        fair = probabilidades_implicitas_sem_vig(cotacoes_h2h)
         for nome, prob_modelo in [(home_team, probs['casa']), ("Draw", probs['empate']), (away_team, probs['fora'])]:
-            prob_odd = fair.get(nome)
-            if prob_odd is not None and prob_modelo - prob_odd >= 0.03:
-                partes.append(f"[DIVERGÊNCIA em {nome}: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
+            prob_mercado = fair.get(nome)
+            if prob_mercado is not None and prob_modelo - prob_mercado >= 0.03:
+                partes.append(f"[DIVERGÊNCIA em {nome}: modelo {prob_modelo*100:.0f}% vs mercado {prob_mercado*100:.0f}%]")
 
-    if odds_totals_25:
-        fair_t = probabilidades_implicitas_sem_vig(odds_totals_25)
+    if cotacoes_totals_25:
+        fair_t = probabilidades_implicitas_sem_vig(cotacoes_totals_25)
         for nome, prob_modelo in [("Over", probs['over25']), ("Under", probs['under25'])]:
-            prob_odd = fair_t.get(nome)
-            if prob_odd is not None and prob_modelo - prob_odd >= 0.03:
-                partes.append(f"[DIVERGÊNCIA em {nome} 2.5: modelo {prob_modelo*100:.0f}% vs mercado {prob_odd*100:.0f}%]")
+            prob_mercado = fair_t.get(nome)
+            if prob_mercado is not None and prob_modelo - prob_mercado >= 0.03:
+                partes.append(f"[DIVERGÊNCIA em {nome} 2.5: modelo {prob_modelo*100:.0f}% vs mercado {prob_mercado*100:.0f}%]")
 
     return "MODELO (Poisson, baseado em médias reais de gols): " + " | ".join(partes)
 
 # ==========================================
-# 5. ETAPA 1: COLETAR ODDS E MONTAR A BASE DE DADOS
+# 5. ETAPA 1: COLETAR COTAÇÕES E MONTAR A BASE DE DADOS
 # ==========================================
 def buscar_jogos_do_dia():
     jogos_disponiveis = []
@@ -250,9 +250,9 @@ def buscar_jogos_do_dia():
                     if bookmakers:
                         bm = next((b for b in bookmakers if b['key'] == 'betano'), bookmakers[0])
 
-                        odds_h2h = {}
-                        odds_totals_25 = {}
-                        odds_str_list = []
+                        cotacoes_h2h = {}
+                        cotacoes_totals_25 = {}
+                        cotacoes_str_list = []
                         for market in bm['markets']:
                             m_key = market['key'].upper()
                             outcomes_list = []
@@ -260,10 +260,10 @@ def buscar_jogos_do_dia():
                                 point = f" {o.get('point')}" if o.get('point') is not None else ""
                                 outcomes_list.append(f"{o.get('name')}{point}: {o.get('price')}")
                                 if market['key'] == 'h2h' and o.get('price'):
-                                    odds_h2h[o.get('name')] = o.get('price')
+                                    cotacoes_h2h[o.get('name')] = o.get('price')
                                 if market['key'] == 'totals' and o.get('point') == 2.5 and o.get('price'):
-                                    odds_totals_25[o.get('name')] = o.get('price')
-                            odds_str_list.append(f"[{m_key}] {' / '.join(outcomes_list)}")
+                                    cotacoes_totals_25[o.get('name')] = o.get('price')
+                            cotacoes_str_list.append(f"[{m_key}] {' / '.join(outcomes_list)}")
 
                         resumo_casa = buscar_em_dicionario(tabela_liga, jogo['home_team'])
                         resumo_fora = buscar_em_dicionario(tabela_liga, jogo['away_team'])
@@ -271,20 +271,20 @@ def buscar_jogos_do_dia():
                         texto_fora = resumo_fora["texto"] if isinstance(resumo_fora, dict) else "Sem dados de tabela"
                         modelo_texto = montar_texto_modelo(
                             jogo['home_team'], jogo['away_team'],
-                            resumo_casa, resumo_fora, odds_h2h, odds_totals_25
+                            resumo_casa, resumo_fora, cotacoes_h2h, cotacoes_totals_25
                         )
 
                         info_jogo = (
                             f"LIGA: {liga} | DATA: {data_jogo} \n"
                             f"CASA: {jogo['home_team']} (Tabela: {texto_casa}) \n"
                             f"FORA: {jogo['away_team']} (Tabela: {texto_fora}) \n"
-                            f"ODDS: {' | '.join(odds_str_list)} \n"
+                            f"COTAÇÕES: {' | '.join(cotacoes_str_list)} \n"
                             f"{modelo_texto} \n"
                             + "-" * 40
                         )
                         jogos_disponiveis.append(info_jogo)
         except Exception as e:
-            print(f"[Odds] Falha ao consultar {liga}: {descrever_erro(e)}")
+            print(f"[Cotações] Falha ao consultar {liga}: {descrever_erro(e)}")
             continue
 
     LIMITE_MAXIMO_JOGOS = 30
@@ -299,28 +299,29 @@ def buscar_jogos_do_dia():
 def analisar_com_ia_candidata(lista_de_jogos):
     prompt_master = f"""
     Você é analista de dados especializado em modelagem de probabilidades no futebol.
-    OBJETIVO: montar 1 seleção combinada (odd combinada ~20.00), com jogos do texto abaixo.
+    OBJETIVO: montar 1 seleção combinada (cotação combinada ~20.00), com jogos do texto abaixo.
 
     CRITÉRIOS DE ANÁLISE:
-    1. Baseie-se em posição, saldo, forma recente, odds e, principalmente, na linha MODELO
+    1. Baseie-se em posição, saldo, forma recente, cotações e, principalmente, na linha MODELO
        (probabilidade calculada via Poisson a partir de médias reais de gols). Quando o MODELO
        marcar [DIVERGÊNCIA] em um mercado, a probabilidade estimada está acima da implícita nas
-       odds — priorize esses mercados. Quando o MODELO estiver indisponível para um jogo, trate
+       cotações — priorize esses mercados. Quando o MODELO estiver indisponível para um jogo, trate
        a escolha ali como de maior incerteza.
     2. Só use mercados com dado real por trás: vencedor (H2H) e Over/Under de gols (TOTALS).
        Não invente ou infira estatísticas de escanteios/cartões — não há dado confiável pra isso
        nesta versão do pipeline, então NÃO inclua esses mercados.
     3. NÃO combine duas seleções do mesmo jogo (ex: vencedor + over gols do mesmo confronto),
-       mesmo que pareça aumentar a odd — mercados do mesmo jogo costumam ser correlacionados
-       (ex: time favorito vencer e o jogo ter mais gols andam juntos), e isso infla a odd
+       mesmo que pareça aumentar a cotação — mercados do mesmo jogo costumam ser correlacionados
+       (ex: time favorito vencer e o jogo ter mais gols andam juntos), e isso infla a cotação
        combinada sem valor estatístico real correspondente. Uma seleção por jogo.
 
     FORMATO OBRIGATÓRIO:
     Responda apenas com o texto da seleção combinada e as justificativas breves (cite o MODELO quando usar).
+    Para se referir aos preços de mercado, use sempre o termo "cotação".
     NO FINAL DA MENSAGEM, adicione exatamente a tag ###JOGOS_ESCOLHIDOS### e abaixo dela um JSON
     com os jogos escolhidos, incluindo o mercado e a seleção exatos:
-    [{{"home": "Time A", "away": "Time B", "mercado": "H2H", "selecao": "Time A", "odd": 1.85}},
-     {{"home": "Time C", "away": "Time D", "mercado": "TOTALS", "selecao": "Over", "ponto": 2.5, "odd": 1.72}}]
+    [{{"home": "Time A", "away": "Time B", "mercado": "H2H", "selecao": "Time A", "cotacao": 1.85}},
+     {{"home": "Time C", "away": "Time D", "mercado": "TOTALS", "selecao": "Over", "ponto": 2.5, "cotacao": 1.72}}]
 
     JOGOS DISPONÍVEIS:
     {lista_de_jogos}
@@ -373,7 +374,7 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
     lista_jogos_str = ", ".join([f"{j.get('home')} vs {j.get('away')}" for j in jogos_escolhidos])
 
     prompt_refinamento = f"""
-    Você montou a seguinte seleção combinada, já baseada em modelo estatístico (Poisson) e odds:
+    Você montou a seguinte seleção combinada, já baseada em modelo estatístico (Poisson) e cotações:
     {bilhete_candidato}
 
     Use a ferramenta de Busca do Google (Google Search) para checar, para cada confronto abaixo,
@@ -400,6 +401,7 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
 
     **📊 Checagem:** Desfalques: [X] | Confrontos diretos recentes: [Breve resumo]
 
+    Para se referir aos preços de mercado, use sempre o termo "cotação".
     Responda diretamente com o relatório formatado.
     """
 
@@ -441,8 +443,9 @@ def formatar_fallback_sem_busca(bilhete_candidato, foi_erro_de_quota):
 
     prompt_fallback = f"""
     Reformate o texto abaixo como relatório de análise de probabilidades para Telegram
-    (título, lista numerada de seleções com odd e justificativa breve, sem inventar
-    nenhuma estatística nova).
+    (título, lista numerada de seleções com cotação e justificativa breve, sem inventar
+    nenhuma estatística nova). Para se referir aos preços de mercado, use sempre
+    o termo "cotação".
 
     Para cada jogo, ao final da justificativa, adicione exatamente esta linha:
     **📊 Checagem:** Dado não localizado na busca (checagem indisponível nesta execução).
