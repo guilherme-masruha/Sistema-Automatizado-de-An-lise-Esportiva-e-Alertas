@@ -66,6 +66,11 @@ def descrever_erro(e):
 def criar_cliente_gemini(key):
     return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
 
+# Diferença mínima entre modelo e mercado para contar como divergência (0.03 = 3 pontos).
+DIVERGENCIA_MINIMA = 0.03
+# Quantidade máxima de jogos no ranking enviado.
+TAMANHO_RANKING = 5
+
 # ==========================================
 # 2. NORMALIZAÇÃO DE NOMES
 # ==========================================
@@ -198,36 +203,89 @@ def probabilidades_implicitas_sem_vig(cotacoes_dict):
     if soma == 0: return {}
     return {k: v / soma for k, v in implicitas.items()}
 
-def montar_texto_modelo(home_team, away_team, resumo_casa, resumo_fora, cotacoes_h2h, cotacoes_totals_25):
+def calcular_modelo(resumo_casa, resumo_fora):
+    """Probabilidades do modelo, ou None se faltarem médias de gols de um dos times."""
     if not (isinstance(resumo_casa, dict) and isinstance(resumo_fora, dict)):
-        return "MODELO: indisponível (faltam médias de gols na tabela pra um dos dois times)"
-
+        return None
     exp_casa = (resumo_casa["media_pro"] + resumo_fora["media_contra"]) / 2
     exp_fora = (resumo_fora["media_pro"] + resumo_casa["media_contra"]) / 2
-    probs = calcular_probabilidades_poisson(exp_casa, exp_fora)
+    return calcular_probabilidades_poisson(exp_casa, exp_fora)
 
-    partes = [f"Casa {probs['casa']*100:.0f}% / Empate {probs['empate']*100:.0f}% / Fora {probs['fora']*100:.0f}%"]
+def calcular_divergencias(home_team, away_team, probs, cotacoes_h2h, cotacoes_totals_25):
+    """Lista os mercados em que o modelo estima probabilidade maior que a implícita nas cotações."""
+    comparacoes = [
+        ("H2H", None, cotacoes_h2h,
+         [(home_team, probs["casa"]), ("Draw", probs["empate"]), (away_team, probs["fora"])]),
+        ("TOTALS", 2.5, cotacoes_totals_25,
+         [("Over", probs["over25"]), ("Under", probs["under25"])]),
+    ]
+    divergencias = []
+    for mercado, ponto, cotacoes, estimativas in comparacoes:
+        implicitas = probabilidades_implicitas_sem_vig(cotacoes)
+        for selecao, prob_modelo in estimativas:
+            prob_mercado = implicitas.get(selecao)
+            if prob_mercado is None or prob_modelo - prob_mercado < DIVERGENCIA_MINIMA:
+                continue
+            item = {
+                "home": home_team, "away": away_team, "mercado": mercado, "selecao": selecao,
+                "cotacao": cotacoes[selecao],
+                "prob_modelo": round(prob_modelo, 4), "prob_mercado": round(prob_mercado, 4)
+            }
+            if ponto is not None:
+                item["ponto"] = ponto
+            divergencias.append(item)
+    return divergencias
 
-    if cotacoes_h2h:
-        fair = probabilidades_implicitas_sem_vig(cotacoes_h2h)
-        for nome, prob_modelo in [(home_team, probs['casa']), ("Draw", probs['empate']), (away_team, probs['fora'])]:
-            prob_mercado = fair.get(nome)
-            if prob_mercado is not None and prob_modelo - prob_mercado >= 0.03:
-                partes.append(f"[DIVERGÊNCIA em {nome}: modelo {prob_modelo*100:.0f}% vs mercado {prob_mercado*100:.0f}%]")
+def diferenca(item):
+    return item["prob_modelo"] - item["prob_mercado"]
 
-    if cotacoes_totals_25:
-        fair_t = probabilidades_implicitas_sem_vig(cotacoes_totals_25)
-        for nome, prob_modelo in [("Over", probs['over25']), ("Under", probs['under25'])]:
-            prob_mercado = fair_t.get(nome)
-            if prob_mercado is not None and prob_modelo - prob_mercado >= 0.03:
-                partes.append(f"[DIVERGÊNCIA em {nome} 2.5: modelo {prob_modelo*100:.0f}% vs mercado {prob_mercado*100:.0f}%]")
+def montar_ranking(jogos):
+    """Maior divergência de cada jogo, da maior para a menor, limitada a TAMANHO_RANKING."""
+    com_divergencia = [j for j in jogos if j["divergencias"]]
+    ranking = [
+        {"analise": max(j["divergencias"], key=diferenca), "dados": j["dados"]}
+        for j in com_divergencia
+    ]
+    ranking.sort(key=lambda r: diferenca(r["analise"]), reverse=True)
+    return ranking[:TAMANHO_RANKING]
 
-    return "MODELO (Poisson, baseado em médias reais de gols): " + " | ".join(partes)
+def descrever_selecao(item):
+    if item["mercado"] == "TOTALS":
+        lado = "Mais" if item["selecao"] == "Over" else "Menos"
+        return f"{lado} de {item['ponto']} gols"
+    if item["selecao"] == "Draw":
+        return "Empate"
+    return f"Vitória: {item['selecao']}"
+
+def formatar_ranking(ranking, total_jogos, jogos_com_modelo):
+    linhas = [
+        "📊 Divergências entre modelo e mercado",
+        f"{total_jogos} jogo(s) coletado(s), {jogos_com_modelo} com dados suficientes para o modelo.",
+    ]
+    if not ranking:
+        motivo = ("Nenhuma divergência relevante encontrada hoje." if jogos_com_modelo else
+                  "Não foi possível calcular o modelo: faltam dados da tabela.")
+        linhas += ["", motivo]
+        return "\n".join(linhas)
+    for i, r in enumerate(ranking, start=1):
+        a = r["analise"]
+        modelo, mercado = round(a["prob_modelo"] * 100), round(a["prob_mercado"] * 100)
+        linhas += [
+            "",
+            f"{i}. {a['home']} x {a['away']}",
+            f"{descrever_selecao(a)}",
+            f"Modelo {modelo}% | Mercado {mercado}% | "
+            f"Diferença +{modelo - mercado} p.p. | Cotação {a['cotacao']}",
+        ]
+    linhas += ["", "Diferenças grandes também podem indicar limitação do modelo, que não considera "
+                   "desfalques nem mando de campo."]
+    return "\n".join(linhas)
 
 # ==========================================
 # 5. ETAPA 1: COLETAR COTAÇÕES E MONTAR A BASE DE DADOS
 # ==========================================
 def buscar_jogos_do_dia():
+    """Retorna uma lista de dicts: {dados, tem_modelo, divergencias}."""
     jogos_disponiveis = []
     hoje_utc = datetime.now(timezone.utc).date()
     tabelas_cache = {}
@@ -270,20 +328,20 @@ def buscar_jogos_do_dia():
                         resumo_fora = buscar_em_dicionario(tabela_liga, jogo['away_team'])
                         texto_casa = resumo_casa["texto"] if isinstance(resumo_casa, dict) else "Sem dados de tabela"
                         texto_fora = resumo_fora["texto"] if isinstance(resumo_fora, dict) else "Sem dados de tabela"
-                        modelo_texto = montar_texto_modelo(
-                            jogo['home_team'], jogo['away_team'],
-                            resumo_casa, resumo_fora, cotacoes_h2h, cotacoes_totals_25
-                        )
+                        probs = calcular_modelo(resumo_casa, resumo_fora)
+                        divergencias = calcular_divergencias(
+                            jogo['home_team'], jogo['away_team'], probs, cotacoes_h2h, cotacoes_totals_25
+                        ) if probs else []
 
                         info_jogo = (
                             f"LIGA: {liga} | DATA: {data_jogo} \n"
                             f"CASA: {jogo['home_team']} (Tabela: {texto_casa}) \n"
                             f"FORA: {jogo['away_team']} (Tabela: {texto_fora}) \n"
-                            f"COTAÇÕES: {' | '.join(cotacoes_str_list)} \n"
-                            f"{modelo_texto} \n"
-                            + "-" * 40
+                            f"COTAÇÕES: {' | '.join(cotacoes_str_list)}"
                         )
-                        jogos_disponiveis.append(info_jogo)
+                        jogos_disponiveis.append({
+                            "dados": info_jogo, "tem_modelo": probs is not None, "divergencias": divergencias
+                        })
         except Exception as e:
             print(f"[Cotações] Falha ao consultar {liga}: {descrever_erro(e)}")
             ligas_com_falha += 1
@@ -294,44 +352,39 @@ def buscar_jogos_do_dia():
         print("Erro Crítico: nenhuma liga respondeu na coleta de cotações.")
         exit(1)
 
-    LIMITE_MAXIMO_JOGOS = 30
-    if len(jogos_disponiveis) > LIMITE_MAXIMO_JOGOS:
-        jogos_disponiveis = jogos_disponiveis[:LIMITE_MAXIMO_JOGOS]
-
-    return "\n".join(jogos_disponiveis)
+    return jogos_disponiveis
 
 # ==========================================
-# 6. ETAPA 1: ANÁLISE INICIAL COM IA
+# 6. ETAPA 1: COMENTÁRIOS DA IA SOBRE O RANKING
 # ==========================================
-def analisar_com_ia_candidata(lista_de_jogos):
+def comentar_ranking(ranking):
+    """Pede ao Gemini um comentário por jogo. Retorna None se todas as chaves falharem.
+    Os números do relatório vêm do Python; a IA só escreve o texto de apoio."""
+    itens = "\n\n".join(
+        f"{i}. {r['analise']['home']} x {r['analise']['away']}\n"
+        f"DIVERGÊNCIA: {descrever_selecao(r['analise'])} "
+        f"(modelo {r['analise']['prob_modelo']*100:.0f}%, mercado {r['analise']['prob_mercado']*100:.0f}%)\n"
+        f"{r['dados']}"
+        for i, r in enumerate(ranking, start=1)
+    )
     prompt_master = f"""
     Você é analista de dados especializado em modelagem de probabilidades no futebol.
-    OBJETIVO: montar 1 seleção combinada (cotação combinada ~20.00), com jogos do texto abaixo.
+    OBJETIVO: comentar cada divergência da lista abaixo, já calculada e ordenada por um modelo de
+    Poisson baseado em médias de gols. O leitor verá a lista com os números antes do seu texto.
 
-    CRITÉRIOS DE ANÁLISE:
-    1. Baseie-se em posição, saldo, forma recente, cotações e, principalmente, na linha MODELO
-       (probabilidade calculada via Poisson a partir de médias reais de gols). Quando o MODELO
-       marcar [DIVERGÊNCIA] em um mercado, a probabilidade estimada está acima da implícita nas
-       cotações — priorize esses mercados. Quando o MODELO estiver indisponível para um jogo, trate
-       a escolha ali como de maior incerteza.
-    2. Só use mercados com dado real por trás: vencedor (H2H) e Over/Under de gols (TOTALS).
-       Não invente ou infira estatísticas de escanteios/cartões — não há dado confiável pra isso
-       nesta versão do pipeline, então NÃO inclua esses mercados.
-    3. NÃO combine duas seleções do mesmo jogo (ex: vencedor + over gols do mesmo confronto),
-       mesmo que pareça aumentar a cotação — mercados do mesmo jogo costumam ser correlacionados
-       (ex: time favorito vencer e o jogo ter mais gols andam juntos), e isso infla a cotação
-       combinada sem valor estatístico real correspondente. Uma seleção por jogo.
+    CRITÉRIOS:
+    1. Para cada jogo, explique em 2 ou 3 frases o que nos dados (posição, saldo, médias de gols,
+       forma) ajuda a entender a divergência e o que pode enfraquecê-la.
+    2. Use só os dados fornecidos. Não invente estatísticas, desfalques nem notícias.
+    3. Mantenha a ordem e a numeração. Não troque as seleções nem altere os números.
+    4. Tom descritivo e neutro: não recomende apostas e não prometa resultados.
+    5. Para se referir aos preços de mercado, use sempre o termo "cotação".
 
-    FORMATO OBRIGATÓRIO:
-    Responda apenas com o texto da seleção combinada e as justificativas breves (cite o MODELO quando usar).
-    Para se referir aos preços de mercado, use sempre o termo "cotação".
-    NO FINAL DA MENSAGEM, adicione exatamente a tag ###JOGOS_ESCOLHIDOS### e abaixo dela um JSON
-    com os jogos escolhidos, incluindo o mercado e a seleção exatos:
-    [{{"home": "Time A", "away": "Time B", "mercado": "H2H", "selecao": "Time A", "cotacao": 1.85}},
-     {{"home": "Time C", "away": "Time D", "mercado": "TOTALS", "selecao": "Over", "ponto": 2.5, "cotacao": 1.72}}]
+    FORMATO: texto puro, sem Markdown. Uma linha com o número e os times, e o comentário abaixo.
+    Responda só com os comentários, sem introdução nem conclusão.
 
-    JOGOS DISPONÍVEIS:
-    {lista_de_jogos}
+    LISTA:
+    {itens}
     """
     for i, key in enumerate(GEMINI_KEYS, start=1):
         try:
@@ -348,41 +401,28 @@ def analisar_com_ia_candidata(lista_de_jogos):
         except Exception as e:
             print(f"[Etapa 1] Erro na chave {i}: {descrever_erro(e)}")
             continue
-    return "Erro Crítico: Todas as chaves falharam na Etapa 1."
-
-def extrair_candidata(resposta):
-    if "###JOGOS_ESCOLHIDOS###" not in resposta:
-        return resposta, []
-    texto, json_str = resposta.split("###JOGOS_ESCOLHIDOS###", 1)
-    json_str = json_str.replace("```json", "").replace("```", "").strip()
-    try:
-        jogos = json.loads(json_str)
-    except Exception:
-        jogos = []
-    return texto.strip(), jogos
+    return None
 
 # ==========================================
 # 7. ETAPA 2: CHECAGEM DE CONTEXTO VIA GOOGLE SEARCH
 #    (focada só no que os dados estruturados NÃO cobrem:
 #    desfalques de última hora e confrontos diretos recentes)
 # ==========================================
-# Com GROUNDING_ATIVO=false, a Etapa 2 pula a busca e só formata o relatório,
+# Com GROUNDING_ATIVO=false, a Etapa 2 é pulada e os comentários seguem como estão,
 # sem gastar uma tentativa por chave quando a busca não está disponível.
 GROUNDING_ATIVO = os.getenv("GROUNDING_ATIVO", "true").strip().lower() == "true"
 
-def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
-    if not jogos_escolhidos:
-        return bilhete_candidato
-
+def refinar_com_google_search(comentarios, ranking):
+    """Complementa os comentários com a busca. Se ela falhar, devolve os originais."""
     if not GROUNDING_ATIVO:
-        print("[Etapa 2] GROUNDING_ATIVO=false — pulando busca, indo direto pro fallback formatado.")
-        return formatar_fallback_sem_busca(bilhete_candidato, foi_erro_de_quota=False)
+        print("[Etapa 2] GROUNDING_ATIVO=false — busca não executada.")
+        return comentarios
 
-    lista_jogos_str = ", ".join([f"{j.get('home')} vs {j.get('away')}" for j in jogos_escolhidos])
+    lista_jogos_str = ", ".join(f"{r['analise']['home']} vs {r['analise']['away']}" for r in ranking)
 
     prompt_refinamento = f"""
-    Você montou a seguinte seleção combinada, já baseada em modelo estatístico (Poisson) e cotações:
-    {bilhete_candidato}
+    Você escreveu os comentários abaixo sobre divergências entre um modelo de Poisson e o mercado:
+    {comentarios}
 
     Use a ferramenta de Busca do Google (Google Search) para checar, para cada confronto abaixo,
     apenas o que os dados estruturados do pipeline NÃO cobrem:
@@ -397,22 +437,17 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
     "Dado não localizado na busca". NUNCA invente estatísticas.
 
     TAREFA DE REFINAMENTO:
-    - Cruze o resultado da sua pesquisa com a análise que você montou.
-    - Se um desfalque relevante contradiz a tese estatística (ex: artilheiro suspenso), TROQUE o
-      mercado escolhido por um de menor incerteza, ou remova essa seleção se não houver alternativa.
-    - Caso contrário, mantenha e enriqueça a justificativa.
+    - Mantenha a ordem, a numeração, as seleções e os números.
+    - Se um desfalque relevante enfraquece a divergência (ex: artilheiro suspenso), diga isso
+      no comentário do jogo.
 
-    FORMATO DE SAÍDA EXIGIDO:
-    Crie o relatório final de análise, em formato adequado ao Telegram. Na seção de 🔍 FUNDAMENTAÇÃO TÁTICA,
-    ao final da explicação de CADA JOGO, adicione OBRIGATORIAMENTE esta linha exata:
-
-    **📊 Checagem:** Desfalques: [X] | Confrontos diretos recentes: [Breve resumo]
+    FORMATO: texto puro, sem Markdown. Ao final do comentário de CADA JOGO, adicione esta linha:
+    Checagem: Desfalques: [X] | Confrontos diretos recentes: [Breve resumo]
 
     Para se referir aos preços de mercado, use sempre o termo "cotação".
-    Responda diretamente com o relatório formatado.
+    Responda só com os comentários, sem introdução nem conclusão.
     """
 
-    ultimo_erro_foi_quota = False
     for i, key in enumerate(GEMINI_KEYS, start=1):
         try:
             print(f"[Etapa 2] Consultando Google Search (chave {i}/{len(GEMINI_KEYS)}, modelo {MODEL_GROUNDING})...")
@@ -431,54 +466,13 @@ def refinar_com_google_search(bilhete_candidato, jogos_escolhidos):
         except Exception as e:
             msg = str(e)
             if "RESOURCE_EXHAUSTED" in msg or "429" in msg:
-                ultimo_erro_foi_quota = True
                 print(f"[Etapa 2] Cota de grounding esgotada na chave {i}.")
             else:
                 print(f"[Etapa 2] Erro na chave {i}: {descrever_erro(e)}")
             continue
 
-    print("[Etapa 2] Todas as chaves falharam. Formatando fallback sem busca...")
-    return formatar_fallback_sem_busca(bilhete_candidato, ultimo_erro_foi_quota)
-
-
-def formatar_fallback_sem_busca(bilhete_candidato, foi_erro_de_quota):
-    aviso = (
-        "⚠️ Checagem de desfalques/confrontos diretos indisponível hoje "
-        "(cota de grounding esgotada no projeto)." if foi_erro_de_quota else
-        "⚠️ Checagem de desfalques/confrontos diretos indisponível hoje."
-    )
-
-    prompt_fallback = f"""
-    Reformate o texto abaixo como relatório de análise de probabilidades para Telegram
-    (título, lista numerada de seleções com cotação e justificativa breve, sem inventar
-    nenhuma estatística nova). Para se referir aos preços de mercado, use sempre
-    o termo "cotação".
-
-    Para cada jogo, ao final da justificativa, adicione exatamente esta linha:
-    **📊 Checagem:** Dado não localizado na busca (checagem indisponível nesta execução).
-
-    No topo da mensagem, inclua esta linha de aviso, sem alterá-la:
-    {aviso}
-
-    TEXTO ORIGINAL:
-    {bilhete_candidato}
-    """
-    for i, key in enumerate(GEMINI_KEYS, start=1):
-        try:
-            client = criar_cliente_gemini(key)
-            response = client.models.generate_content(
-                model=MODEL_PADRAO,
-                contents=prompt_fallback,
-                config=types.GenerateContentConfig(temperature=0.1)
-            )
-            if response.text:
-                return response.text
-            print(f"[Formatação] Resposta vazia na chave {i}.")
-        except Exception as e:
-            print(f"[Formatação] Erro na chave {i}: {descrever_erro(e)}")
-            continue
-
-    return f"{aviso}\n\n{bilhete_candidato}"
+    print("[Etapa 2] Todas as chaves falharam. Mantendo os comentários sem a busca.")
+    return comentarios
 
 # ==========================================
 # 8. HISTÓRICO E VERIFICAÇÃO DE RESULTADOS
@@ -499,7 +493,7 @@ def salvar_historico(historico):
     except Exception as e:
         print(f"[Histórico] Falha ao salvar: {e}")
 
-def registrar_bilhete(escolhidos):
+def registrar_analise(escolhidos):
     if not escolhidos:
         return
     historico = carregar_historico()
@@ -609,13 +603,15 @@ def verificar_resultados_pendentes():
 # ==========================================
 # 9. TELEGRAM E EXECUÇÃO
 # ==========================================
-def enviar_telegram(mensagem):
+def enviar_telegram(mensagem, markdown=True):
     """Envia a mensagem em blocos. Retorna False se algum bloco não for entregue."""
     entregue = True
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     pedacos = [mensagem[i:i+4000] for i in range(0, len(mensagem), 4000)]
     for pedaco in pedacos:
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": pedaco, "parse_mode": "Markdown"}
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": pedaco}
+        if markdown:
+            payload["parse_mode"] = "Markdown"
         try:
             requests.post(url, json=payload, timeout=15).raise_for_status()
             time.sleep(1)
@@ -635,29 +631,31 @@ if __name__ == "__main__":
     if resumo_resultados:
         enviar_telegram(resumo_resultados)
 
-    grade = buscar_jogos_do_dia()
-    if not grade:
+    jogos = buscar_jogos_do_dia()
+    if not jogos:
         print("Nenhum jogo disponível para análise.")
         exit()
 
-    print("Etapa 1: Gerando análise inicial...")
-    resposta_bruta = analisar_com_ia_candidata(grade)
+    ranking = montar_ranking(jogos)
+    jogos_com_modelo = sum(1 for j in jogos if j["tem_modelo"])
+    print(f"{len(jogos)} jogo(s) coletado(s), {jogos_com_modelo} com modelo, {len(ranking)} no ranking.")
+    relatorio = formatar_ranking(ranking, len(jogos), jogos_com_modelo)
 
-    if "Erro Crítico" in resposta_bruta:
-        print(resposta_bruta)
-        enviar_telegram(f"❌ {resposta_bruta}")
+    comentarios = None
+    if ranking:
+        print("Etapa 1: Gerando comentários do ranking...")
+        comentarios = comentar_ranking(ranking)
+        if comentarios:
+            print("Etapa 2: Checando contexto dos jogos...")
+            comentarios = refinar_com_google_search(comentarios, ranking)
+            relatorio += f"\n\n🔍 Comentários\n\n{comentarios.strip()}"
+        else:
+            print("Erro Crítico: todas as chaves do Gemini falharam. Enviando só o ranking.")
+            relatorio += "\n\n⚠️ Comentários da IA indisponíveis nesta execução."
+
+    # Texto puro: nomes de times e respostas da IA podem conter caracteres de Markdown.
+    entregue = enviar_telegram(relatorio, markdown=False)
+    registrar_analise([r["analise"] for r in ranking])
+    if not entregue or (ranking and not comentarios):
         exit(1)
-
-    candidata, escolhidos = extrair_candidata(resposta_bruta)
-
-    if escolhidos:
-        print(f"Etapa 2: Checando contexto de {len(escolhidos)} jogo(s)...")
-        bilhete_final = refinar_com_google_search(candidata, escolhidos)
-    else:
-        bilhete_final = candidata
-
-    entregue = enviar_telegram(bilhete_final.strip())
-    registrar_bilhete(escolhidos)
-    if not entregue:
-        exit(1)
-    print("\nConcluído!") 
+    print("\nConcluído!")
