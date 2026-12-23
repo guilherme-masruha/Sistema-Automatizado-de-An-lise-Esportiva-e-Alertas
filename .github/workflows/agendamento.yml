@@ -2,7 +2,6 @@ name: Execução de análise esportiva
 
 on:
   schedule:
-    # Roda todo dia às 08h00 BRT (11h00 UTC)
     - cron: '0 11 * * *'
   workflow_dispatch: 
 
