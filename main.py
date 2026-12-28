@@ -52,7 +52,7 @@ MAPA_COMPETICOES_FOOTBALL_DATA = {
 # Histórico das seleções enviadas, usado para comparar o modelo com os resultados.
 # IMPORTANTE: no GitHub Actions o runner é efêmero. Sem persistir este arquivo
 # (commit no repositório ou storage externo), o histórico não acumula.
-HISTORICO_PATH = "historico_apostas.json"
+HISTORICO_PATH = "historico_analises.json"
 
 # Tempo máximo de espera por resposta do Gemini, em milissegundos.
 GEMINI_TIMEOUT_MS = 120_000
@@ -194,7 +194,7 @@ def calcular_probabilidades_poisson(exp_casa, exp_fora, max_gols=6):
         "over25": p_over25, "under25": 1 - p_over25
     }
 
-def probabilidades_implicitas_sem_vig(cotacoes_dict):
+def probabilidades_implicitas_sem_margem(cotacoes_dict):
     """Remove a margem embutida nas cotações (overround) normalizando as probabilidades
     implícitas (1/cotação) pra somarem 100%. Sem isso, a comparação com o modelo
     fica injustamente pessimista pro lado do modelo."""
@@ -221,7 +221,7 @@ def calcular_divergencias(home_team, away_team, probs, cotacoes_h2h, cotacoes_to
     ]
     divergencias = []
     for mercado, ponto, cotacoes, estimativas in comparacoes:
-        implicitas = probabilidades_implicitas_sem_vig(cotacoes)
+        implicitas = probabilidades_implicitas_sem_margem(cotacoes)
         for selecao, prob_modelo in estimativas:
             prob_mercado = implicitas.get(selecao)
             if prob_mercado is None or prob_modelo - prob_mercado < DIVERGENCIA_MINIMA:
@@ -287,7 +287,7 @@ def formatar_ranking(ranking, total_jogos, jogos_com_modelo):
 def buscar_jogos_do_dia():
     """Retorna uma lista de dicts: {dados, tem_modelo, divergencias}."""
     jogos_disponiveis = []
-    hoje_utc = datetime.now(timezone.utc).date()
+    agora_utc = datetime.now(timezone.utc)
     tabelas_cache = {}
     ligas_com_falha = 0
 
@@ -303,11 +303,13 @@ def buscar_jogos_do_dia():
             resposta = requests.get(url, params=params, timeout=10)
             resposta.raise_for_status()
             for jogo in resposta.json():
-                data_jogo = datetime.strptime(jogo['commence_time'], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).date()
-                if 0 <= (data_jogo - hoje_utc).days <= 1:
+                inicio_jogo = datetime.strptime(jogo['commence_time'], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                data_jogo = inicio_jogo.date()
+                # Jogos já iniciados ficam de fora: a cotação ao vivo reflete o placar, e o modelo não.
+                if inicio_jogo > agora_utc and (data_jogo - agora_utc.date()).days <= 1:
                     bookmakers = jogo.get('bookmakers', [])
                     if bookmakers:
-                        bm = next((b for b in bookmakers if b['key'] == 'betano'), bookmakers[0])
+                        bm = bookmakers[0]
 
                         cotacoes_h2h = {}
                         cotacoes_totals_25 = {}
@@ -376,6 +378,8 @@ def comentar_ranking(ranking):
     1. Para cada jogo, explique em 2 ou 3 frases o que nos dados (posição, saldo, médias de gols,
        forma) ajuda a entender a divergência e o que pode enfraquecê-la.
     2. Use só os dados fornecidos. Não invente estatísticas, desfalques nem notícias.
+       O modelo NÃO considera mando de campo nem desfalques: cite o mando só como algo que pode
+       enfraquecer a divergência, nunca como motivo da estimativa do modelo.
     3. Mantenha a ordem e a numeração. Não troque as seleções nem altere os números.
     4. Tom descritivo e neutro: não recomende apostas e não prometa resultados.
     5. Para se referir aos preços de mercado, use sempre o termo "cotação".
@@ -516,16 +520,16 @@ def _avaliar_selecao(jogo_registrado, placar_casa, placar_fora):
         else:
             vencedor = "Draw"
         if selecao.lower() == "draw":
-            return "green" if vencedor == "Draw" else "red"
-        return "green" if times_equivalentes(vencedor, selecao) else "red"
+            return "confirmada" if vencedor == "Draw" else "nao_confirmada"
+        return "confirmada" if times_equivalentes(vencedor, selecao) else "nao_confirmada"
 
     if mercado == "TOTALS":
         total = placar_casa + placar_fora
         ponto = jogo_registrado.get("ponto", 2.5)
         if "over" in selecao.lower():
-            return "green" if total > ponto else "red"
+            return "confirmada" if total > ponto else "nao_confirmada"
         if "under" in selecao.lower():
-            return "green" if total < ponto else "red"
+            return "confirmada" if total < ponto else "nao_confirmada"
 
     return "manual"  # outros mercados não são classificados automaticamente
 
@@ -553,7 +557,7 @@ def verificar_resultados_pendentes():
     for entrada in pendentes:
         todos_resolvidos = True
         for jogo in entrada["jogos"]:
-            if jogo.get("resultado") in ("green", "red", "manual"):
+            if jogo.get("resultado") in ("confirmada", "nao_confirmada", "manual"):
                 continue
             encontrado = False
             for resultados_liga in placares_por_liga.values():
@@ -585,19 +589,19 @@ def verificar_resultados_pendentes():
     if not recem_verificados:
         return None
 
-    todos_graduados = [j for e in historico if e["status"] == "verificado" for j in e["jogos"] if j.get("resultado") in ("green", "red")]
-    if not todos_graduados:
+    verificadas = [j for e in historico if e["status"] == "verificado" for j in e["jogos"] if j.get("resultado") in ("confirmada", "nao_confirmada")]
+    if not verificadas:
         return None
-    greens = sum(1 for j in todos_graduados if j["resultado"] == "green")
-    total = len(todos_graduados)
-    taxa = (greens / total * 100) if total else 0
+    confirmadas = sum(1 for j in verificadas if j["resultado"] == "confirmada")
+    total = len(verificadas)
+    taxa = (confirmadas / total * 100) if total else 0
 
     linhas = [f"📈 *Resultados verificados agora:*"]
     for entrada in recem_verificados:
         for j in entrada["jogos"]:
-            emoji = "✅" if j.get("resultado") == "green" else ("❌" if j.get("resultado") == "red" else "➖")
+            emoji = "✅" if j.get("resultado") == "confirmada" else ("❌" if j.get("resultado") == "nao_confirmada" else "➖")
             linhas.append(f"{emoji} {j['home']} x {j['away']} ({j.get('mercado','?')}: {j.get('selecao','?')}) — {j.get('placar','?')}")
-    linhas.append(f"\n*Taxa de concordância do modelo (seleções verificadas): {greens}/{total} = {taxa:.0f}%*")
+    linhas.append(f"\n*Taxa de concordância do modelo (seleções verificadas): {confirmadas}/{total} = {taxa:.0f}%*")
     return "\n".join(linhas)
 
 # ==========================================
